@@ -18,11 +18,13 @@ import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcHandoffResult,
+	RpcHandoffStruct,
 	RpcHostToolCallRequest,
 	RpcHostToolCancelRequest,
 	RpcHostToolDefinition,
 	RpcHostToolResult,
 	RpcHostToolUpdate,
+	RpcMemoryEntry,
 	RpcResponse,
 	RpcSessionState,
 	RpcSubagentEventFrame,
@@ -31,6 +33,7 @@ import type {
 	RpcSubagentProgressFrame,
 	RpcSubagentSnapshot,
 	RpcSubagentSubscriptionLevel,
+	RpcToolApprovalRequest,
 } from "./rpc-types";
 
 /** Distributive Omit that works with union types */
@@ -190,6 +193,13 @@ function isRpcExtensionUiRequest(value: unknown): value is RpcExtensionUIRequest
 	return value.type === "extension_ui_request" && typeof value.id === "string" && typeof value.method === "string";
 }
 
+// === Orchestrator extensions (fork) ===
+/** PB-5: live tool approval request frame (host replies via respondApproval). */
+function isRpcToolApprovalRequest(value: unknown): value is RpcToolApprovalRequest {
+	if (!isRecord(value)) return false;
+	return value.type === "tool_approval_request" && typeof value.callId === "string";
+}
+
 function normalizeToolResult<TDetails>(result: RpcClientToolResult<TDetails>): AgentToolResult<TDetails> {
 	if (typeof result === "string") {
 		return {
@@ -217,6 +227,9 @@ export class RpcClient {
 	#pendingHostToolCalls = new Map<string, { controller: AbortController }>();
 	#requestId = 0;
 	#extensionUiListeners: Set<(req: RpcExtensionUIRequest) => void> = new Set();
+	// === Orchestrator extensions (fork) ===
+	// PB-5: live tool approval request subscribers (host approves/denies via respondApproval).
+	#toolApprovalListeners = new Set<(req: RpcToolApprovalRequest) => void>();
 	#abortController = new AbortController();
 
 	constructor(private options: RpcClientOptions = {}) {
@@ -625,6 +638,93 @@ export class RpcClient {
 		return this.#getData(response);
 	}
 
+	// =========================================================================
+	// === Orchestrator extensions (fork) ===
+	// Memory (mnemopi). These reject when the child was spawned without
+	// memory.backend=mnemopi.
+	// =========================================================================
+
+	/**
+	 * Recall scoped memories for a query. Optional `limit` truncates host-side
+	 * (the backend's own recall limit is config-driven).
+	 */
+	async recallMemory(query: string, limit?: number): Promise<RpcMemoryEntry[]> {
+		const response = await this.#send({ type: "mem_recall", query, limit });
+		return this.#getData<{ memories: RpcMemoryEntry[] }>(response).memories;
+	}
+
+	/**
+	 * Retain one or more memories into the scoped retain bank.
+	 * @returns The ids of the entries that were written (failed writes are omitted).
+	 */
+	async retainMemory(items: Array<{ content: string; context?: string }>): Promise<string[]> {
+		const response = await this.#send({ type: "mem_retain", items });
+		return this.#getData<{ retainedIds: string[] }>(response).retainedIds;
+	}
+
+	/**
+	 * Force consolidation of working memory (retain current session, flush
+	 * extractions, sleep banks). LLM-driven, so this can take seconds — uses a
+	 * long RPC timeout.
+	 */
+	async consolidateMemory(): Promise<void> {
+		await this.#send({ type: "mem_consolidate" }, 600_000);
+	}
+
+	/**
+	 * Cross-window resume from a persisted session file. Superset of
+	 * `switchSession`: returns the loaded sessionId/file and, when `entryId` is
+	 * given, atomically branches at that user-message checkpoint.
+	 */
+	async resume(
+		sessionFile: string,
+		entryId?: string,
+	): Promise<{
+		sessionId: string;
+		sessionFile: string;
+		parentSession?: string;
+		cancelled: boolean;
+		branchedText?: string;
+	}> {
+		const response = await this.#send({ type: "resume", sessionFile, entryId });
+		return this.#getData(response);
+	}
+
+	/**
+	 * Durably inject a structured handoff context without firing a turn. The
+	 * successor sees it on its next prompt. `runId` is recorded on the entry.
+	 * @returns The persisted entry id.
+	 */
+	async injectContext(handoffStruct: RpcHandoffStruct, runId?: string): Promise<{ entryId: string }> {
+		const response = await this.#send({ type: "inject_context", runId, handoffStruct });
+		return this.#getData(response);
+	}
+
+	/**
+	 * Live approve/deny (PB-5). Subscribe to structured `tool_approval_request`
+	 * events. Reply with {@link respondApproval} using the event's `callId`.
+	 * @returns Unsubscribe function.
+	 */
+	onToolApprovalRequest(listener: (req: RpcToolApprovalRequest) => void): () => void {
+		this.#toolApprovalListeners.add(listener);
+		return () => {
+			this.#toolApprovalListeners.delete(listener);
+		};
+	}
+
+	/**
+	 * Live approve/deny (PB-5). Respond to a `tool_approval_request` event
+	 * (subscribe via {@link onToolApprovalRequest}). `callId` is the event's
+	 * `callId` (the agent-core toolCallId). `decision: "deny"` lets the tool error
+	 * and the turn continue; `"allow"` runs the tool. Unknown callIds reject as a
+	 * server error.
+	 * @returns Whether the decision was applied as an allow.
+	 */
+	async respondApproval(callId: string, decision: "allow" | "deny"): Promise<boolean> {
+		const response = await this.#send({ type: "respond_approval", callId, decision });
+		return this.#getData<{ approved: boolean }>(response).approved;
+	}
+
 	/**
 	 * Export session to HTML.
 	 */
@@ -819,6 +919,16 @@ export class RpcClient {
 
 		if (isRpcExtensionUiRequest(data)) {
 			for (const listener of this.#extensionUiListeners) {
+				listener(data);
+			}
+			return;
+		}
+
+		// === Orchestrator extensions (fork) ===
+		// PB-5: deliver live approval requests to subscribers. Not an AgentEvent,
+		// so it has its own dispatch branch (peer to extension_ui_request).
+		if (isRpcToolApprovalRequest(data)) {
+			for (const listener of this.#toolApprovalListeners) {
 				listener(data);
 			}
 			return;

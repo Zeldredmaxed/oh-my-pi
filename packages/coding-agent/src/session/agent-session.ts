@@ -5220,6 +5220,35 @@ export class AgentSession {
 		});
 	}
 
+	/**
+	 * fork: Durably inject a context block without running the agent.
+	 *
+	 * Appends a custom message to both live agent state (so the next turn sees it)
+	 * and the persisted session file (so it survives resume/reload). Unlike
+	 * promptCustomMessage, this never starts a turn. Used by the RPC `inject_context`
+	 * command for cross-session handoff-context injection.
+	 *
+	 * @returns The id of the persisted custom message entry.
+	 * @throws If a turn is in flight (cannot append mid-stream); use steer instead.
+	 */
+	injectContext(content: string, opts?: { customType?: string; details?: unknown }): string {
+		if (this.isStreaming) {
+			throw new Error("cannot inject_context while streaming; use steer");
+		}
+		const customType = opts?.customType ?? "injected_context";
+		const message: CustomMessage = {
+			role: "custom",
+			customType,
+			content,
+			display: true,
+			details: opts?.details,
+			attribution: "user",
+			timestamp: Date.now(),
+		};
+		this.agent.appendMessage(message);
+		return this.sessionManager.appendCustomMessageEntry(customType, content, true, opts?.details, "user");
+	}
+
 	async #promptWithMessage(
 		message: AgentMessage,
 		expandedText: string,

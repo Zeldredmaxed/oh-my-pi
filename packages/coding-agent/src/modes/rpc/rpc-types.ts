@@ -84,7 +84,21 @@ export type RpcCommand =
 
 	// Login
 	| { id?: string; type: "get_login_providers" }
-	| { id?: string; type: "login"; providerId: string };
+	| { id?: string; type: "login"; providerId: string }
+
+	// === Orchestrator extensions (fork) ===
+	// Memory (mnemopi backend; errors when memory.backend !== "mnemopi")
+	| { id?: string; type: "mem_recall"; query: string; limit?: number }
+	| { id?: string; type: "mem_retain"; items: Array<{ content: string; context?: string }> }
+	| { id?: string; type: "mem_consolidate" }
+	// Cross-window resume from a persisted session file. Optional entryId atomically
+	// switches then branches at a user-message checkpoint.
+	| { id?: string; type: "resume"; sessionFile: string; entryId?: string }
+	// Durable cross-session context injection for the handoff chain (no turn fired).
+	| { id?: string; type: "inject_context"; runId?: string; handoffStruct: RpcHandoffStruct }
+	// Live approve/deny (PB-5): host replies to a tool_approval_request event,
+	// keyed on the stable agent-core toolCallId. Peer to extension_ui_response.
+	| { id?: string; type: "respond_approval"; callId: string; decision: "allow" | "deny" };
 
 // ============================================================================
 // RPC State
@@ -160,6 +174,31 @@ export interface RpcSubagentMessagesResult {
 	reset: boolean;
 	entries: FileEntry[];
 	messages: AgentMessage[];
+}
+
+// === Orchestrator extensions (fork) ===
+/** A single recalled mnemopi memory, flattened for the RPC wire. */
+export interface RpcMemoryEntry {
+	id: string;
+	content: string;
+	source?: string;
+	timestamp?: string;
+	score?: number;
+}
+
+/**
+ * Structured handoff payload for `inject_context`. Every field is optional; the
+ * server renders whichever fields are present into a single `<injected-context>`
+ * block. Used by the context-handoff chain to durably seed a successor session.
+ */
+export interface RpcHandoffStruct {
+	goal_spec?: string;
+	constraints?: string;
+	decisions?: string[];
+	entities?: string[];
+	open_questions?: string[];
+	blockers?: string[];
+	narrative?: string;
 }
 
 // ============================================================================
@@ -295,6 +334,31 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "login"; success: true; data: { providerId: string } }
 
+	// === Orchestrator extensions (fork) ===
+	// Memory
+	| { id?: string; type: "response"; command: "mem_recall"; success: true; data: { memories: RpcMemoryEntry[] } }
+	| { id?: string; type: "response"; command: "mem_retain"; success: true; data: { retainedIds: string[] } }
+	| { id?: string; type: "response"; command: "mem_consolidate"; success: true }
+	// Cross-window resume. `parentSession` is reserved for forward-compat (the host
+	// tracks lineage in its own run graph in v1, so it is not populated here yet).
+	| {
+			id?: string;
+			type: "response";
+			command: "resume";
+			success: true;
+			data: {
+				sessionId: string;
+				sessionFile: string;
+				parentSession?: string;
+				cancelled: boolean;
+				branchedText?: string;
+			};
+	  }
+	// Durable context injection (no turn fired); returns the persisted entry id.
+	| { id?: string; type: "response"; command: "inject_context"; success: true; data: { entryId: string } }
+	// Live approve/deny (PB-5): ack that the decision was applied to the waiter.
+	| { id?: string; type: "response"; command: "respond_approval"; success: true; data: { approved: boolean } }
+
 	// Error response (any command can fail)
 	| { id?: string; type: "response"; command: string; success: false; error: string };
 
@@ -371,6 +435,24 @@ export type RpcExtensionUIRequest =
 	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
 	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
 	| { type: "extension_ui_request"; id: string; method: "open_url"; url: string; instructions?: string };
+
+// === Orchestrator extensions (fork) ===
+/**
+ * Live approve/deny request (PB-5). Emitted on stdout (NOT a "response") when a
+ * tool call requires approval and the RPC UI context is active. The host replies
+ * with a `respond_approval` command carrying the same `callId`. `callId` equals
+ * the agent-core `toolCallId` so simultaneous approvals correlate unambiguously.
+ * `arguments` is truncated via `truncateForPrompt` before reaching the wire.
+ */
+export interface RpcToolApprovalRequest {
+	type: "tool_approval_request";
+	callId: string;
+	sessionId: string;
+	toolName: string;
+	tier: "read" | "write" | "exec";
+	arguments: Record<string, unknown>;
+	reason?: string;
+}
 
 // ============================================================================
 // Host Tool Frames (bidirectional)

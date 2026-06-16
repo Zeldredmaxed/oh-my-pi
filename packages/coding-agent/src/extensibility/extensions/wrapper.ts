@@ -5,10 +5,33 @@ import type { AgentTool, AgentToolContext, AgentToolUpdateCallback } from "@oh-m
 import type { ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import type { Settings } from "../../config/settings";
 import type { Theme } from "../../modes/theme/theme";
-import { type ApprovalMode, formatApprovalPrompt, requiresApproval } from "../../tools/approval";
+import {
+	type ApprovalMode,
+	formatApprovalPrompt,
+	requiresApproval,
+	resolveApproval as resolveApprovalPolicy,
+	truncateForPrompt,
+} from "../../tools/approval";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { RegisteredTool, ToolCallEventResult } from "./types";
+
+// === Orchestrator extensions (fork) ===
+/**
+ * PB-5: shape tool params into a wire-safe `Record<string, unknown>` for the
+ * structured approval request, truncating large string values via
+ * `truncateForPrompt` so we never emit unbounded/sensitive payloads on stdout.
+ */
+function truncateApprovalArguments(params: unknown): Record<string, unknown> {
+	if (!params || typeof params !== "object" || Array.isArray(params)) {
+		return { value: truncateForPrompt(typeof params === "string" ? params : JSON.stringify(params ?? null)) };
+	}
+	const out: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(params as Record<string, unknown>)) {
+		out[key] = typeof value === "string" ? truncateForPrompt(value) : value;
+	}
+	return out;
+}
 
 /**
  * Adapts a RegisteredTool into an AgentTool.
@@ -161,17 +184,37 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const uiContext = this.runner.getUIContext();
-			let choice: string | undefined;
+			let approved: boolean;
 			try {
-				choice = await uiContext.select(formatApprovalPrompt(this.tool, params, approvalCheck.reason), [
-					"Approve",
-					"Deny",
-				]);
+				// === Orchestrator extensions (fork) ===
+				// PB-5: prefer the structured live approval round-trip when the UI
+				// context implements it (RPC mode). The host receives toolName/tier/
+				// arguments keyed on the stable toolCallId. UI surfaces without it
+				// (TUI/ACP) fall back to today's generic select dialog, unchanged.
+				if (uiContext.requestApproval) {
+					// `tier` is not on requiresApproval's result; recompute via
+					// resolveApproval (same inputs) for the structured event.
+					const tier = resolveApprovalPolicy(this.tool, params, approvalMode, userPolicies).tier;
+					const truncatedArgs = truncateApprovalArguments(params);
+					approved = await uiContext.requestApproval({
+						toolCallId,
+						sessionId,
+						toolName: this.tool.name,
+						tier,
+						arguments: truncatedArgs,
+						...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+					});
+				} else {
+					const choice = await uiContext.select(
+						formatApprovalPrompt(this.tool, params, approvalCheck.reason),
+						["Approve", "Deny"],
+					);
+					approved = choice === "Approve";
+				}
 			} catch (err) {
 				await resolveApproval(false, err instanceof Error ? err.message : "approval aborted");
 				throw err;
 			}
-			const approved = choice === "Approve";
 			await resolveApproval(approved, approved ? undefined : "denied by user");
 			if (!approved) {
 				throw new Error(`Tool call denied by user: ${this.tool.name}`);

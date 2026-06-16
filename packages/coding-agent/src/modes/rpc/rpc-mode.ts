@@ -21,6 +21,7 @@ import {
 	type ExtensionUISelectItem,
 	type ExtensionWidgetOptions,
 	getExtensionUISelectOptionLabel,
+	type ToolApprovalRequest,
 } from "../../extensibility/extensions";
 import { buildSkillPromptMessage } from "../../extensibility/skills";
 import { loadSlashCommands } from "../../extensibility/slash-commands";
@@ -38,6 +39,7 @@ import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcHandoffStruct,
 	RpcHostToolCallRequest,
 	RpcHostToolCancelRequest,
 	RpcHostToolDefinition,
@@ -46,6 +48,7 @@ import type {
 	RpcResponse,
 	RpcSessionState,
 	RpcSubagentSubscriptionLevel,
+	RpcToolApprovalRequest,
 } from "./rpc-types";
 
 // Re-export types for consumers
@@ -56,10 +59,33 @@ export type PendingExtensionRequest = {
 	reject: (error: Error) => void;
 };
 
+// === Orchestrator extensions (fork) ===
+/**
+ * PB-5 live approve/deny. A pending approval blocks `wrapper.execute` until the
+ * host sends `respond_approval` (or the timeout fires and auto-denies).
+ */
+export type PendingApproval = {
+	resolve: (allowed: boolean) => void;
+	reject: (error: Error) => void;
+};
+
+/**
+ * Max time to wait for a host approval decision before auto-DENYING (resolve
+ * false). Mandatory so a non-responding host can never hang a turn forever.
+ * Override via `PI_RPC_APPROVAL_TIMEOUT_MS` (milliseconds).
+ */
+export const APPROVAL_TIMEOUT_MS: number = (() => {
+	const raw = $env.PI_RPC_APPROVAL_TIMEOUT_MS;
+	const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : 300_000;
+})();
+
 type RpcOutput = (
 	obj:
 		| RpcResponse
 		| RpcExtensionUIRequest
+		// === Orchestrator extensions (fork) ===
+		| RpcToolApprovalRequest
 		| RpcHostToolCallRequest
 		| RpcHostToolCancelRequest
 		| RpcHostUriRequest
@@ -246,6 +272,28 @@ export async function handleRpcSessionChange(
 	throw new Error("Unsupported RPC session change command");
 }
 
+/**
+ * fork: Render a structured handoff payload into a single `<injected-context>`
+ * block for the `inject_context` RPC. Only present fields are emitted.
+ */
+function formatHandoffStruct(struct: RpcHandoffStruct): string {
+	const sections: string[] = [];
+	const bullets = (label: string, items?: string[]) => {
+		if (items && items.length > 0) {
+			sections.push(`## ${label}\n${items.map(item => `- ${item}`).join("\n")}`);
+		}
+	};
+	if (struct.goal_spec) sections.push(`## Goal\n${struct.goal_spec}`);
+	if (struct.constraints) sections.push(`## Constraints\n${struct.constraints}`);
+	bullets("Decisions", struct.decisions);
+	bullets("Entities", struct.entities);
+	bullets("Open questions", struct.open_questions);
+	bullets("Blockers", struct.blockers);
+	if (struct.narrative) sections.push(`## Narrative\n${struct.narrative}`);
+	const body = sections.join("\n\n") || "(empty handoff)";
+	return `<injected-context>\n${body}\n</injected-context>`;
+}
+
 function normalizeHostToolDefinitions(tools: RpcHostToolDefinition[]): RpcHostToolDefinition[] {
 	return tools.map((tool, index) => {
 		const name = typeof tool.name === "string" ? tool.name.trim() : "";
@@ -396,6 +444,11 @@ export async function runRpcMode(
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 
 	const pendingExtensionRequests = new Map<string, PendingExtensionRequest>();
+	// === Orchestrator extensions (fork) ===
+	// PB-5: blocking waiters for live tool approvals, keyed by the agent-core
+	// toolCallId. Owned here (where stdin is read) so respond_approval can resolve
+	// the matching waiter directly.
+	const pendingApprovals = new Map<string, PendingApproval>();
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	const subagentRegistry = eventBus ? new RpcSubagentRegistry(eventBus, output) : undefined;
@@ -410,7 +463,50 @@ export async function runRpcMode(
 		constructor(
 			private pendingRequests: Map<string, PendingExtensionRequest>,
 			private output: (obj: RpcResponse | RpcExtensionUIRequest | object) => void,
+			// === Orchestrator extensions (fork) ===
+			// PB-5: shared approval waiter map (resolved by the respond_approval branch).
+			private pendingApprovals?: Map<string, PendingApproval>,
 		) {}
+
+		// === Orchestrator extensions (fork) ===
+		/**
+		 * PB-5 live approve/deny. Emits a structured `tool_approval_request` frame
+		 * and blocks on a waiter keyed by the agent-core `toolCallId`, mirroring the
+		 * `select`/`pendingExtensionRequests` pattern. A mandatory timeout auto-DENIES
+		 * (resolves false) so a silent host can never hang the turn. The host resolves
+		 * it via the `respond_approval` stdin command.
+		 */
+		requestApproval(req: ToolApprovalRequest): Promise<boolean> {
+			const approvals = this.pendingApprovals;
+			// No waiter map (e.g. login's transient context) → fail safe by denying.
+			if (!approvals) return Promise.resolve(false);
+			const callId = req.toolCallId;
+			const { promise, resolve, reject } = Promise.withResolvers<boolean>();
+			const timeout = setTimeout(() => {
+				approvals.delete(callId);
+				resolve(false); // auto-deny on timeout
+			}, APPROVAL_TIMEOUT_MS);
+			approvals.set(callId, {
+				resolve: (allowed: boolean) => {
+					clearTimeout(timeout);
+					resolve(allowed);
+				},
+				reject: (err: Error) => {
+					clearTimeout(timeout);
+					reject(err);
+				},
+			});
+			this.output({
+				type: "tool_approval_request",
+				callId,
+				sessionId: req.sessionId,
+				toolName: req.toolName,
+				tier: req.tier,
+				arguments: req.arguments,
+				...(req.reason ? { reason: req.reason } : {}),
+			} as RpcToolApprovalRequest);
+			return promise;
+		}
 
 		/** Helper for dialog methods with signal/timeout support */
 		#createDialogPromise<T>(
@@ -637,7 +733,7 @@ export async function runRpcMode(
 	// Wire up UI context for tool execution (ask tool, etc.) and extensions.
 	// A single shared instance routes all responses received on stdin to the
 	// correct waiting promise regardless of which code path created the request.
-	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output);
+	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output, pendingApprovals);
 	setToolUIContext?.(rpcUiContext, true);
 
 	// Set up extensions with RPC-based UI context
@@ -1013,6 +1109,131 @@ export async function runRpcMode(
 			}
 
 			// =================================================================
+			// === Orchestrator extensions (fork) ===
+			// Memory (mnemopi). Thin adapters over MnemopiSessionState; error when
+			// the backend is off (memory.backend !== "mnemopi" at spawn).
+			// =================================================================
+
+			case "mem_recall": {
+				const state = session.getMnemopiSessionState();
+				if (!state) {
+					return error(id, "mem_recall", "Mnemopi backend not enabled (set memory.backend=mnemopi at spawn)");
+				}
+				try {
+					const results = await state.recallResultsScoped(command.query);
+					const limited =
+						typeof command.limit === "number" ? results.slice(0, Math.max(0, command.limit)) : results;
+					const memories = limited.map(r => ({
+						id: r.id,
+						content: r.content,
+						source: r.source ?? undefined,
+						timestamp: r.timestamp ?? undefined,
+						score: r.score ?? r.importance,
+					}));
+					return success(id, "mem_recall", { memories });
+				} catch (err) {
+					return error(id, "mem_recall", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "mem_retain": {
+				const state = session.getMnemopiSessionState();
+				if (!state) {
+					return error(id, "mem_retain", "Mnemopi backend not enabled (set memory.backend=mnemopi at spawn)");
+				}
+				const retainedIds: string[] = [];
+				for (const item of command.items) {
+					const rid = state.rememberScoped(item.content, {
+						source: "rpc-host",
+						importance: 0.8,
+						metadata: {
+							session_id: state.sessionId,
+							cwd: session.sessionManager.getCwd(),
+							context: item.context ?? null,
+							tool: "mem_retain",
+						},
+						scope: "bank",
+						extract: true,
+						extractEntities: true,
+						veracity: "tool",
+						memoryType: "fact",
+					});
+					if (rid) retainedIds.push(rid);
+				}
+				return success(id, "mem_retain", { retainedIds });
+			}
+
+			case "mem_consolidate": {
+				const state = session.getMnemopiSessionState();
+				if (!state) {
+					return error(id, "mem_consolidate", "Mnemopi backend not enabled (set memory.backend=mnemopi at spawn)");
+				}
+				try {
+					await state.consolidate();
+					return success(id, "mem_consolidate");
+				} catch (err) {
+					return error(id, "mem_consolidate", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			// =================================================================
+			// Cross-window resume + durable context injection (handoff chain).
+			// `resume` is a superset of `switch_session` that returns the loaded
+			// sessionId/file and optionally branches at a user-message checkpoint.
+			// `inject_context` seeds durable context without firing a turn.
+			// =================================================================
+
+			case "resume": {
+				try {
+					const switched = await session.switchSession(command.sessionFile);
+					if (!switched) {
+						return success(id, "resume", {
+							sessionId: session.sessionId,
+							sessionFile: session.sessionFile ?? command.sessionFile,
+							cancelled: true,
+						});
+					}
+					subagentRegistry?.clear();
+					let branchedText: string | undefined;
+					if (command.entryId) {
+						// branch throws if entryId is not a user-message entry in the
+						// just-loaded session — the surrounding try maps it to an error.
+						const branched = await session.branch(command.entryId);
+						if (branched.cancelled) {
+							return success(id, "resume", {
+								sessionId: session.sessionId,
+								sessionFile: session.sessionFile ?? command.sessionFile,
+								cancelled: true,
+							});
+						}
+						branchedText = branched.selectedText;
+					}
+					await emitAvailableCommandsUpdate();
+					return success(id, "resume", {
+						sessionId: session.sessionId,
+						sessionFile: session.sessionFile ?? command.sessionFile,
+						cancelled: false,
+						branchedText,
+					});
+				} catch (err) {
+					return error(id, "resume", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			case "inject_context": {
+				try {
+					const text = formatHandoffStruct(command.handoffStruct);
+					const entryId = session.injectContext(text, {
+						customType: "injected_context",
+						details: command.runId ? { runId: command.runId } : undefined,
+					});
+					return success(id, "inject_context", { entryId });
+				} catch (err) {
+					return error(id, "inject_context", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			// =================================================================
 			// Messages
 			// =================================================================
 
@@ -1120,6 +1341,24 @@ export async function runRpcMode(
 				continue;
 			}
 
+			// === Orchestrator extensions (fork) ===
+			// PB-5: host's decision for a live tool_approval_request. Peer to the
+			// extension_ui_response branch — resolves the matching approval waiter
+			// keyed on the agent-core toolCallId. Unknown callId → structured error.
+			if ((parsed as { type?: string }).type === "respond_approval") {
+				const cmd = parsed as { id?: string; callId: string; decision: "allow" | "deny" };
+				const waiter = pendingApprovals.get(cmd.callId);
+				if (!waiter) {
+					output(error(cmd.id, "respond_approval", `Unknown approval callId: ${cmd.callId}`));
+					continue;
+				}
+				const approved = cmd.decision === "allow";
+				pendingApprovals.delete(cmd.callId);
+				waiter.resolve(approved);
+				output(success(cmd.id, "respond_approval", { approved }));
+				continue;
+			}
+
 			if (isRpcHostToolResult(parsed)) {
 				hostToolBridge.handleResult(parsed);
 				continue;
@@ -1151,6 +1390,13 @@ export async function runRpcMode(
 	// stdin closed — RPC client is gone, exit cleanly
 	hostToolBridge.rejectAllPending("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
+	// === Orchestrator extensions (fork) ===
+	// PB-5: deny any in-flight approvals so blocked tools fail closed rather than
+	// hanging until the timeout when the host disconnects mid-decision.
+	for (const [callId, waiter] of pendingApprovals) {
+		pendingApprovals.delete(callId);
+		waiter.resolve(false);
+	}
 	subagentRegistry?.dispose();
 	process.exit(0);
 }

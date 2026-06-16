@@ -56,7 +56,7 @@ import type {
 	SearchToolInput,
 	WriteToolInput,
 } from "../../tools";
-import type { ApprovalMode } from "../../tools/approval";
+import type { ApprovalMode, ToolTier } from "../../tools/approval";
 import type { EventBus } from "../../utils/event-bus";
 import type {
 	AgentEndEvent,
@@ -111,6 +111,23 @@ export type ExtensionUISelectItem = string | ExtensionUISelectOption;
 
 export function getExtensionUISelectOptionLabel(option: ExtensionUISelectItem): string {
 	return typeof option === "string" ? option : option.label;
+}
+
+// === Orchestrator extensions (fork) ===
+/**
+ * Structured approval request passed to `ExtensionUIContext.requestApproval`
+ * (PB-5). Carries the stable agent-core `toolCallId` for correlation plus the
+ * tool name/tier/arguments the host needs to render a live approve/deny prompt.
+ * `arguments` is expected to be truncated by the caller before reaching the wire.
+ */
+export interface ToolApprovalRequest {
+	/** Stable agent-core tool call id (correlation key). */
+	toolCallId: string;
+	sessionId: string;
+	toolName: string;
+	tier: ToolTier;
+	arguments: Record<string, unknown>;
+	reason?: string;
 }
 
 /**
@@ -178,6 +195,16 @@ export interface ExtensionUIContext {
 
 	/** Show a confirmation dialog. */
 	confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean>;
+
+	// === Orchestrator extensions (fork) ===
+	/**
+	 * Request a live mid-turn tool approval (PB-5). Optional: when present, the
+	 * tool wrapper prefers this over the generic `select` dialog so the host
+	 * receives a structured request (toolName/tier/arguments/toolCallId) and can
+	 * correlate the decision on the real `toolCallId`. Resolves `true` to allow,
+	 * `false` to deny. UI surfaces that do not implement it fall back to `select`.
+	 */
+	requestApproval?(req: ToolApprovalRequest): Promise<boolean>;
 
 	/** Show a text input dialog. */
 	input(title: string, placeholder?: string, dialogOptions?: ExtensionUIDialogOptions): Promise<string | undefined>;

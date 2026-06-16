@@ -153,8 +153,22 @@ const RPC_BACKGROUND_DEFAULTED_SETTING_PATHS: SettingPath[] = [
 	"bash.autoBackground.thresholdMs",
 ];
 
+// fork: a host that launches `omp --mode rpc` can retain explicit control of
+// specific host-defaulted settings — notably `memory.backend`, so the Dex
+// orchestrator's second brain (mnemopi) can be enabled — by listing the paths in
+// the OMP_RPC_KEEP_SETTINGS env var (comma-separated). Listed paths are excluded
+// from the forced-to-default override, so the host's own settings layer
+// (--config / project config) wins. This is the explicit opt-in the
+// HOST_DEFAULTED_SETTING_PATHS comment refers to, exposed for the CLI rpc path.
+function hostRetainedSettingPaths(): Set<string> {
+	const raw = process.env.OMP_RPC_KEEP_SETTINGS;
+	return new Set(raw ? raw.split(",").map(path => path.trim()).filter(Boolean) : []);
+}
+
 function applyDefaultSettingOverrides(settingPaths: SettingPath[], targetSettings: Settings): void {
+	const retained = hostRetainedSettingPaths();
 	for (const settingPath of settingPaths) {
+		if (retained.has(settingPath)) continue;
 		targetSettings.override(settingPath, getDefault(settingPath));
 	}
 }
