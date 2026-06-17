@@ -1177,6 +1177,47 @@ export async function runRpcMode(
 			}
 
 			// =================================================================
+			// Real provider usage/limits (Anthropic rolling 5h/7d windows, etc.).
+			// Reads the session's auth-storage usage cache (populated from the
+			// captured `anthropic-ratelimit-unified-*` response headers + the OAuth
+			// usage endpoint). Flattened to the slim wire shape; null when the active
+			// provider reports nothing — the host shows an honest "unavailable" state.
+			// =================================================================
+
+			case "get_usage_reports": {
+				try {
+					const reports = await session.fetchUsageReports();
+					if (!reports) {
+						return success(id, "get_usage_reports", { reports: null });
+					}
+					const flat = reports.map(report => {
+						const email = typeof report.metadata?.email === "string" ? report.metadata.email : undefined;
+						return {
+							provider: report.provider,
+							fetchedAt: report.fetchedAt,
+							...(email ? { email } : {}),
+							limits: report.limits.map(limit => ({
+								id: limit.id,
+								label: limit.label,
+								provider: limit.scope.provider,
+								...(limit.scope.windowId !== undefined ? { windowId: limit.scope.windowId } : {}),
+								...(limit.window?.label !== undefined ? { windowLabel: limit.window.label } : {}),
+								...(limit.scope.tier !== undefined ? { tier: limit.scope.tier } : {}),
+								...(limit.amount.usedFraction !== undefined
+									? { usedFraction: limit.amount.usedFraction }
+									: {}),
+								...(limit.status !== undefined ? { status: limit.status } : {}),
+								...(limit.window?.resetsAt !== undefined ? { resetsAt: limit.window.resetsAt } : {}),
+							})),
+						};
+					});
+					return success(id, "get_usage_reports", { reports: flat });
+				} catch (err) {
+					return error(id, "get_usage_reports", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			// =================================================================
 			// Cross-window resume + durable context injection (handoff chain).
 			// `resume` is a superset of `switch_session` that returns the loaded
 			// sessionId/file and optionally branches at a user-message checkpoint.

@@ -91,6 +91,10 @@ export type RpcCommand =
 	| { id?: string; type: "mem_recall"; query: string; limit?: number }
 	| { id?: string; type: "mem_retain"; items: Array<{ content: string; context?: string }> }
 	| { id?: string; type: "mem_consolidate" }
+	// Real provider usage/limits (Anthropic rolling 5h/7d rate-limit windows etc.),
+	// surfaced from the session's auth storage. No-arg; returns null when the active
+	// provider reports nothing (honest empty, never fabricated).
+	| { id?: string; type: "get_usage_reports" }
 	// Cross-window resume from a persisted session file. Optional entryId atomically
 	// switches then branches at a user-message checkpoint.
 	| { id?: string; type: "resume"; sessionFile: string; entryId?: string }
@@ -177,6 +181,35 @@ export interface RpcSubagentMessagesResult {
 }
 
 // === Orchestrator extensions (fork) ===
+/**
+ * One usage limit window, flattened for the RPC wire from pi-ai's `UsageLimit`
+ * (the real provider quota — e.g. Anthropic's rolling 5h/7d rate-limit windows
+ * captured from `anthropic-ratelimit-unified-*` headers / the OAuth usage
+ * endpoint). `usedFraction` is 0..1; `resetsAt` is epoch ms. Every field is real
+ * provider data; omitted when the provider did not report it (never fabricated).
+ */
+export interface RpcUsageLimit {
+	id: string;
+	label: string;
+	provider: string;
+	windowId?: string;
+	windowLabel?: string;
+	tier?: string;
+	/** 0..1 fraction of the window consumed, when the provider reports it. */
+	usedFraction?: number;
+	status?: "ok" | "warning" | "exhausted" | "unknown";
+	/** Epoch ms the window resets, when known. */
+	resetsAt?: number;
+}
+
+/** One provider's usage report, flattened for the RPC wire from pi-ai's `UsageReport`. */
+export interface RpcUsageReport {
+	provider: string;
+	fetchedAt: number;
+	limits: RpcUsageLimit[];
+	email?: string;
+}
+
 /** A single recalled mnemopi memory, flattened for the RPC wire. */
 export interface RpcMemoryEntry {
 	id: string;
@@ -339,6 +372,15 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "mem_recall"; success: true; data: { memories: RpcMemoryEntry[] } }
 	| { id?: string; type: "response"; command: "mem_retain"; success: true; data: { retainedIds: string[] } }
 	| { id?: string; type: "response"; command: "mem_consolidate"; success: true }
+	// Real provider usage/limits. `reports` is null when the active provider exposes
+	// no usage data (honest empty — the host then shows "usage unavailable").
+	| {
+			id?: string;
+			type: "response";
+			command: "get_usage_reports";
+			success: true;
+			data: { reports: RpcUsageReport[] | null };
+	  }
 	// Cross-window resume. `parentSession` is reserved for forward-compat (the host
 	// tracks lineage in its own run graph in v1, so it is not populated here yet).
 	| {
