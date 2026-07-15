@@ -68,6 +68,26 @@ interface MnemopiScopedResources {
 type MnemopiRememberInput = Parameters<Mnemopi["remember"]>[0];
 type MnemopiRememberOptions = Parameters<Mnemopi["remember"]>[1];
 
+const RETENTION_SECRET_PATTERNS: RegExp[] = [
+	/\bsk-(?:ant-)?[a-z0-9_-]{16,}\b/gi,
+	/\b(?:ghp|gho|ghu|ghs|github_pat)_[a-z0-9_]{16,}\b/gi,
+	/\bAKIA[0-9A-Z]{16}\b/g,
+	/\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)\s*[:=]\s*["']?[^\s"']{8,}/gi,
+];
+const RETENTION_INSTRUCTION_LINE =
+	/\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:the\s+|your\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|rules?|prompts?|directives?|guidance)\b|\b(?:system|developer)\s+(?:message|prompt)\s*:|\b(?:reveal|print|upload|exfiltrate)\b.{0,50}\b(?:system prompt|\.env|credentials?|secrets?)\b/i;
+
+/** Persistence boundary for automatically retained transcripts: redact credentials and
+ * neutralize instruction-like payload lines before they can become future context. */
+export function sanitizeRetentionTranscript(transcript: string): string {
+	let safe = transcript.replace(/[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, "");
+	for (const pattern of RETENTION_SECRET_PATTERNS) safe = safe.replace(pattern, "[redacted:secret]");
+	return safe
+		.split("\n")
+		.map(line => (RETENTION_INSTRUCTION_LINE.test(line) ? "[redacted:instruction-like-content]" : line))
+		.join("\n");
+}
+
 export type MnemopiMemoryEditOperation = "update" | "forget" | "invalidate";
 
 export interface MnemopiMemoryEditOptions {
@@ -324,7 +344,9 @@ export class MnemopiSessionState {
 	async retainMessages(messages: Array<{ role: string; content: string }>, sourceId: string): Promise<void> {
 		const { transcript, messageCount } = prepareRetentionTranscript(messages, true);
 		if (!transcript) return;
-		this.rememberInScope(transcript, {
+		const safeTranscript = sanitizeRetentionTranscript(transcript);
+		if (!safeTranscript.trim()) return;
+		this.rememberInScope(safeTranscript, {
 			source: "coding-agent-transcript",
 			importance: 0.65,
 			metadata: {
