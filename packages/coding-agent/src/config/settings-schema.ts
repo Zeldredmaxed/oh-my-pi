@@ -2231,6 +2231,10 @@ export const SETTINGS_SCHEMA = {
 	"mnemopi.recallContextTurns": { type: "number", default: 3 },
 	"mnemopi.recallMaxQueryChars": { type: "number", default: 4000 },
 	"mnemopi.injectionTokenLimit": { type: "number", default: 5000 },
+	/** Host-provided stable project identity. Empty keeps the cwd-derived legacy behavior. */
+	"mnemopi.projectId": { type: "string", default: "" },
+	/** Prior roots for safe single-cwd legacy-bank discovery after a project folder move. */
+	"mnemopi.projectAliases": { type: "array", default: [] as string[] },
 	"mnemopi.debug": { type: "boolean", default: false },
 
 	// Hindsight (https://hindsight.vectorize.io)

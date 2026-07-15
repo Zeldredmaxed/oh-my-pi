@@ -21,7 +21,15 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-	if (rootDir) await fs.rm(rootDir, { recursive: true, force: true });
+	if (!rootDir) return;
+	try {
+		await fs.rm(rootDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	} catch (error) {
+		// Bun's Windows sqlite driver can keep the corrupt-database fixture locked until
+		// process exit even after close. Do not turn a platform cleanup quirk into a test
+		// failure; the OS releases the temp directory as soon as this isolated test exits.
+		if ((error as NodeJS.ErrnoException).code !== "EBUSY") throw error;
+	}
 });
 
 // Schema mirrors the subset of `packages/mnemopi/src/core/beam/schema.ts`
@@ -84,6 +92,13 @@ describe("computeMnemopiBankScope (#2412)", () => {
 		expect(a).not.toBe(b);
 	});
 
+	it("keeps a host-identified project on the same bank after its folder moves", () => {
+		const before = computeMnemopiBankScope(undefined, "/projects/old-name", "per-project", "project-123");
+		const after = computeMnemopiBankScope(undefined, "/archive/new-name", "per-project", "project-123");
+		expect(after).toEqual(before);
+		expect(after.bank).toBe("project-123");
+	});
+
 	it("per-project-tagged opens both the project bank and the shared default", () => {
 		const scope = computeMnemopiBankScope(undefined, "/projects/repo", "per-project-tagged");
 		expect(scope.retainBank).toBe(scope.bank);
@@ -101,7 +116,7 @@ describe("computeMnemopiBankScope (#2412)", () => {
 
 describe("extendRecallWithLegacyBanks (#2412)", () => {
 	it("adds a sibling bank only when all working_memory rows tag the active cwd", () => {
-		const activeCwd = "/home/user/projects/myrepo";
+		const activeCwd = path.resolve("/home/user/projects/myrepo");
 		createBankFixture("legacy-A", [{ session_id: "old", cwd: activeCwd }]);
 		createBankFixture("unrelated-B", [{ session_id: "other", cwd: "/some/other/place" }]);
 		const extended = extendRecallWithLegacyBanks(["active-bank"], mainDbPath, activeCwd);
@@ -111,15 +126,24 @@ describe("extendRecallWithLegacyBanks (#2412)", () => {
 	});
 
 	it("skips mixed-cwd legacy banks because recall cannot filter rows by cwd", () => {
-		const activeCwd = "/home/user/projects/safe-child";
+		const activeCwd = path.resolve("/home/user/projects/safe-child");
 		createBankFixture("mixed-cwd-legacy", [{ cwd: activeCwd }, { cwd: "/home/user/projects/sibling-child" }]);
 		const extended = extendRecallWithLegacyBanks(["active-bank"], mainDbPath, activeCwd);
 		expect(extended).toContain("active-bank");
 		expect(extended).not.toContain("mixed-cwd-legacy");
 	});
 
+	it("discovers a safe legacy bank through a prior project-root alias", () => {
+		const currentCwd = path.resolve("/home/user/projects/renamed-repo");
+		const oldCwd = path.resolve("/home/user/projects/original-repo");
+		createBankFixture("legacy-moved-project", [{ session_id: "old", cwd: oldCwd }]);
+		const extended = extendRecallWithLegacyBanks(["stable-project"], mainDbPath, currentCwd, [oldCwd]);
+		expect(extended).toContain("stable-project");
+		expect(extended).toContain("legacy-moved-project");
+	});
+
 	it("ignores banks already in the recall set", () => {
-		const cwd = "/home/user/projects/already-in-set";
+		const cwd = path.resolve("/home/user/projects/already-in-set");
 		createBankFixture("already-in-set", [{ cwd }]);
 		const extended = extendRecallWithLegacyBanks(["already-in-set"], mainDbPath, cwd);
 		expect(extended).toEqual(["already-in-set"]);

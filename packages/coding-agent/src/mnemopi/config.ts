@@ -44,9 +44,13 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 	const cwd = settings.getCwd();
 	const scoping = settings.get("mnemopi.scoping");
 	const dbPath = configuredDbPath ?? path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db");
-	const scope = computeMnemopiBankScope(settings.get("mnemopi.bank"), cwd, scoping);
+	const projectId = settings.get("mnemopi.projectId")?.trim() || undefined;
+	const projectAliases = settings.get("mnemopi.projectAliases");
+	const scope = computeMnemopiBankScope(settings.get("mnemopi.bank"), cwd, scoping, projectId);
 	const recallBanks =
-		scoping === "global" ? scope.recallBanks : extendRecallWithLegacyBanks(scope.recallBanks, dbPath, cwd);
+		scoping === "global"
+			? scope.recallBanks
+			: extendRecallWithLegacyBanks(scope.recallBanks, dbPath, cwd, projectAliases);
 	const llmMode = settings.get("mnemopi.llmMode");
 	const embeddingOverride = settings.get("mnemopi.embeddingModel");
 	const embeddingVariant = settings.get("mnemopi.embeddingVariant");
@@ -125,8 +129,9 @@ export function computeMnemopiBankScope(
 	configured: string | undefined,
 	cwd: string,
 	scoping: MnemopiScoping,
+	stableProjectId?: string,
 ): MnemopiBankScope {
-	const project = projectBank(configured, cwd);
+	const project = projectBank(configured, cwd, stableProjectId);
 	const globalBank = sharedBank(configured);
 	switch (scoping) {
 		case "global":
@@ -169,7 +174,12 @@ function sharedBank(configured: string | undefined): string {
  * fragmented memories (#2412). The git lookup is gone here; the rescue path
  * for already-fragmented installs lives in {@link extendRecallWithLegacyBanks}.
  */
-function projectBank(configured: string | undefined, cwd: string): string {
+function projectBank(configured: string | undefined, cwd: string, stableProjectId?: string): string {
+	const stable = sanitizeBankName(stableProjectId);
+	if (stable) {
+		const base = sanitizeBankName(configured);
+		return limitBankName(base ? `${base}-${stable}` : stable);
+	}
 	const projectRoot = path.resolve(cwd || ".");
 	const project = projectBankSegment(projectRoot);
 	const base = sanitizeBankName(configured);
@@ -196,9 +206,10 @@ export function extendRecallWithLegacyBanks(
 	resolved: readonly string[],
 	dbPath: string,
 	cwd: string,
+	aliases: readonly string[] = [],
 ): readonly string[] {
 	const banksDir = path.join(path.dirname(dbPath), "banks");
-	const cwdAbs = path.resolve(cwd || ".");
+	const roots = [...new Set([cwd, ...aliases].filter(Boolean).map(root => path.resolve(root || ".")))];
 	let entries: fs.Dirent[];
 	try {
 		entries = fs.readdirSync(banksDir, { withFileTypes: true });
@@ -213,7 +224,7 @@ export function extendRecallWithLegacyBanks(
 		if (scanned >= LEGACY_BANK_SCAN_LIMIT) break;
 		scanned++;
 		const candidate = path.join(banksDir, entry.name, "mnemopi.db");
-		if (bankOnlyHasCwd(candidate, cwdAbs)) extras.push(entry.name);
+		if (roots.some(root => bankOnlyHasCwd(candidate, root))) extras.push(entry.name);
 	}
 	return extras.length === 0 ? resolved : [...resolved, ...extras];
 }
