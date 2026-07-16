@@ -506,6 +506,8 @@ export interface RpcHostToolDefinition {
 	description: string;
 	parameters: Record<string, unknown>;
 	hidden?: boolean;
+	/** Optional watchdog for host-owned tools that should answer promptly. */
+	timeoutMs?: number;
 }
 
 /** Emitted by the RPC server when it needs the host to execute a registered tool. */

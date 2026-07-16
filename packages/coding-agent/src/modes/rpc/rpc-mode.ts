@@ -314,6 +314,9 @@ function normalizeHostToolDefinitions(tools: RpcHostToolDefinition[]): RpcHostTo
 			description,
 			parameters: tool.parameters,
 			hidden: tool.hidden === true,
+			...(typeof tool.timeoutMs === "number" && Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0
+				? { timeoutMs: Math.max(1_000, Math.floor(tool.timeoutMs)) }
+				: {}),
 		};
 	});
 }

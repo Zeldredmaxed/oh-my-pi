@@ -129,8 +129,10 @@ export class RpcHostToolBridge {
 		const id = Snowflake.next() as string;
 		const { promise, resolve, reject } = Promise.withResolvers<AgentToolResult<unknown>>();
 		let settled = false;
+		let timeout: ReturnType<typeof setTimeout> | undefined;
 
 		const cleanup = () => {
+			if (timeout !== undefined) clearTimeout(timeout);
 			signal?.removeEventListener("abort", onAbort);
 			this.#pendingCalls.delete(id);
 		};
@@ -163,6 +165,20 @@ export class RpcHostToolBridge {
 			},
 			onUpdate,
 		});
+
+		if (definition.timeoutMs !== undefined && definition.timeoutMs > 0) {
+			timeout = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				this.#output({
+					type: "host_tool_cancel",
+					id: Snowflake.next() as string,
+					targetId: id,
+				});
+				reject(new Error(`Host tool "${definition.name}" did not respond within ${definition.timeoutMs}ms`));
+			}, definition.timeoutMs);
+		}
 
 		this.#output({
 			type: "host_tool_call",

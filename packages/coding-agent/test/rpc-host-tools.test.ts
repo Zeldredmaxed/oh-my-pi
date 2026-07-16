@@ -112,6 +112,40 @@ describe("RpcHostToolBridge", () => {
 		});
 		await expect(execution).rejects.toThrow('Host tool "host_wait" was aborted');
 	});
+
+	it("times out an unanswered host tool instead of hanging the agent turn", async () => {
+		const frames: Array<RpcHostToolCallRequest | RpcHostToolCancelRequest> = [];
+		const bridge = new RpcHostToolBridge(frame => {
+			frames.push(frame);
+		});
+		const [tool] = bridge.setTools([
+			{
+				name: "host_quick",
+				description: "Must answer promptly",
+				parameters: { type: "object", properties: {}, additionalProperties: false },
+				timeoutMs: 20,
+			},
+		]);
+
+		const execution = tool.execute("toolu_timeout", {});
+		const request = frames[0];
+		if (request?.type !== "host_tool_call") {
+			throw new Error("Expected host_tool_call frame");
+		}
+
+		await expect(execution).rejects.toThrow('Host tool "host_quick" did not respond within 20ms');
+		expect(frames[1]).toMatchObject({
+			type: "host_tool_cancel",
+			targetId: request.id,
+		});
+		expect(
+			bridge.handleResult({
+				type: "host_tool_result",
+				id: request.id,
+				result: { content: [{ type: "text", text: "late" }] },
+			}),
+		).toBe(false);
+	});
 });
 
 describe("RpcClient custom tools", () => {
