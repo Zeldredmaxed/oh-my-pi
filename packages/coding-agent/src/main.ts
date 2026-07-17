@@ -1289,7 +1289,12 @@ export async function runRootCommand(
 			notifs.push({ kind: "error", message: modelRegistryError.message });
 		}
 
-		if (!isInteractive && !session.model) {
+		// RPC modes must SURVIVE zero-model startup (Dex fork, 2026-07-17): the host
+		// drives `login` / `get_login_providers` THROUGH the RPC session, so exiting
+		// here made first-run auth a chicken-and-egg (no model → no session → no way
+		// to log in → no model). A model-less RPC session idles; prompts fail with an
+		// honest per-turn error until a login lands.
+		if (!isInteractive && mode !== "rpc" && mode !== "rpc-ui" && !session.model) {
 			if (modelFallbackMessage) {
 				process.stderr.write(`${chalk.red(modelFallbackMessage)}\n`);
 			} else {
