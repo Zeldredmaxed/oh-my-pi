@@ -522,7 +522,11 @@ export async function findMostRecentSession(
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<string | null> {
 	const sessions = await scanSessionDir(sessionDir, storage, false);
-	return sessions[0]?.path ?? null;
+	// Empty shells (session files are created eagerly at spawn — every launch or
+	// project switch mints one) must not shadow the last REAL conversation:
+	// --continue resumes the newest session that actually has messages (Dex fork,
+	// 2026-07-17: eight same-day app updates made history "disappear" every time).
+	return sessions.find(session => session.messageCount > 0)?.path ?? sessions[0]?.path ?? null;
 }
 
 /** Get recent sessions for display in the welcome screen. */
