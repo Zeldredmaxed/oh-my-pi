@@ -257,12 +257,15 @@ describe("InteractiveMode plan review rendering", () => {
 	});
 
 	it("opens the annotation external editor from the real plan review overlay", async () => {
-		const editorPath = path.join(tempDir.path(), "annotation-editor.sh");
+		// A JS fake editor run via the bun binary: a .sh here breaks on Windows,
+		// where shell:true spawn hits the file association (opens an editor GUI)
+		// instead of executing the script.
+		const editorScriptPath = path.join(tempDir.path(), "annotation-editor.mjs");
 		await Bun.write(
-			editorPath,
-			"#!/bin/sh\nprintf '%s\\n%s\\n' '- add rollback command' '- include smoke test' > \"$1\"\n",
+			editorScriptPath,
+			'import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[2], "- add rollback command\\n- include smoke test\\n");\n',
 		);
-		await fs.chmod(editorPath, 0o755);
+		const editorPath = `${process.execPath} ${editorScriptPath}`;
 		const previousEditor = Bun.env.EDITOR;
 		const previousVisual = Bun.env.VISUAL;
 		const keybindings = KeybindingsManager.inMemory({

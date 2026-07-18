@@ -54,7 +54,14 @@ export async function openInEditor(
 		const [editor, ...editorArgs] = editorCmd.split(" ");
 		const stdio = options?.stdio ?? ["inherit", "inherit", "inherit"];
 
-		const child = spawn(editor, [...editorArgs, tmpFile], { stdio, shell: process.platform === "win32" });
+		// win32: a `.sh` editor must run through sh — `shell: true` routes it through
+		// cmd's ShellExecute file association instead (opening the SCRIPT in the user's
+		// .sh-associated app, e.g. VSCode, rather than executing it).
+		const isWin = process.platform === "win32";
+		const isShellScript = isWin && /\.sh$/i.test(editor ?? "");
+		const child = isShellScript
+			? spawn("sh", [editor as string, ...editorArgs, tmpFile], { stdio })
+			: spawn(editor, [...editorArgs, tmpFile], { stdio, shell: isWin });
 		const { promise, reject, resolve } = Promise.withResolvers<number>();
 		child.once("exit", (code, signal) => resolve(code ?? (signal ? -1 : 0)));
 		child.once("error", error => reject(error));
