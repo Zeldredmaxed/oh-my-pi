@@ -15,7 +15,7 @@ import type {
 } from "../types";
 import {
 	type AnthropicAssistantContentBlock,
-	type AnthropicMessage,
+	type AnthropicGatewayMessage,
 	type AnthropicSystem,
 	type AnthropicTool,
 	type AnthropicToolChoice,
@@ -295,13 +295,18 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 
 	const now = Date.now();
 	const messages: Message[] = [];
-	for (const message of data.messages as AnthropicMessage[]) {
+	const systemPrompt = buildSystemPrompt(data.system as AnthropicSystem) ?? [];
+	for (const message of data.messages as AnthropicGatewayMessage[]) {
+		if (message.role === "system") {
+			systemPrompt.push(...(buildSystemPrompt(message.content as AnthropicSystem) ?? []));
+			continue;
+		}
 		if (message.role === "user") {
-			for (const m of walkUserContent(message.content, now)) messages.push(m);
+			for (const m of walkUserContent(message.content as string | AnthropicUserContentBlock[], now)) messages.push(m);
 		} else {
 			const assistant: AssistantMessage = {
 				role: "assistant",
-				content: walkAssistantContent(message.content),
+				content: walkAssistantContent(message.content as string | AnthropicAssistantContentBlock[]),
 				api: "anthropic-messages",
 				provider: "anthropic",
 				model: data.model,
@@ -371,7 +376,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	return {
 		modelId: data.model,
 		context: {
-			systemPrompt: buildSystemPrompt(data.system as AnthropicSystem),
+			systemPrompt: systemPrompt.length > 0 ? systemPrompt : undefined,
 			messages,
 			tools: walkTools(data.tools as AnthropicTool[] | undefined),
 		},

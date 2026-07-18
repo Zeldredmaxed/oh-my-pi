@@ -32,6 +32,7 @@
 	},
 	"scripts": {
 		"build": "bun scripts/build-binary.ts",
+		"unlock-dist": "node -e \"const fs=require('node:fs');if(fs.existsSync('dist/omp.exe'))fs.renameSync('dist/omp.exe','dist/omp.exe.old-'+Date.now())\"",
 		"check": "biome check . && bun run check:types",
 		"check:types": "tsgo -p tsconfig.json --noEmit",
 		"lint": "biome lint .",

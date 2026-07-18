@@ -151,7 +151,18 @@ export const assistantMessageSchema = z.object({
 	content: z.union([z.string(), z.array(assistantContentBlockSchema)]),
 });
 
-export const messageSchema = z.discriminatedUnion("role", [userMessageSchema, assistantMessageSchema]);
+// Claude Code's gateway-compatible transport may append a system turn inside
+// `messages` instead of using only the top-level Anthropic `system` field. It
+// is not part of the public Anthropic API, but accepting the same text shape is
+// required for Anthropic-compatible local gateways. The parser promotes these
+// turns into Context.systemPrompt; they never enter conversational history.
+export const systemMessageSchema = z.object({
+	role: z.literal("system"),
+	content: z.union([z.string(), z.array(systemBlockSchema)]),
+});
+
+export const messageSchema = z.discriminatedUnion("role", [userMessageSchema, assistantMessageSchema, systemMessageSchema]);
+export type AnthropicGatewayMessage = z.infer<typeof messageSchema>;
 
 // ─── Tools ─────────────────────────────────────────────────────────────────
 

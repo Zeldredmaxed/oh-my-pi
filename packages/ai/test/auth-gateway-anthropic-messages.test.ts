@@ -53,6 +53,25 @@ async function collectSse(stream: ReadableStream<Uint8Array>): Promise<SseEvent[
 }
 
 describe("anthropic-messages parseRequest", () => {
+	it("promotes Claude Code inline system turns into the system prompt", () => {
+		const parsed = parseRequest({
+			model: "gpt-5.6-sol",
+			max_tokens: 128,
+			system: "Top-level contract.",
+			messages: [
+				{ role: "user", content: "hi" },
+				{ role: "system", content: [{ type: "text", text: "Claude Code runtime contract." }] },
+			],
+		});
+
+		expect(parsed.context.systemPrompt).toEqual([
+			"Top-level contract.",
+			"Claude Code runtime contract.",
+		]);
+		expect(parsed.context.messages).toHaveLength(1);
+		expect(parsed.context.messages[0]).toMatchObject({ role: "user", content: "hi" });
+	});
+
 	it("parses system + user + assistant(thinking,text,tool_use) + tool_result", () => {
 		const parsed = parseRequest({
 			model: "claude-opus-4-7",

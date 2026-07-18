@@ -29,9 +29,10 @@ import {
 	type SnapshotResponse,
 	startAuthGateway,
 } from "@oh-my-pi/pi-ai";
-import { type GeneratedProvider, getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
+import { type GeneratedProvider, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { getConfigRootDir, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "chalk";
+import { ModelRegistry } from "../config/model-registry";
 import { type AuthBrokerClientConfig, resolveAuthBrokerConfig } from "../session/auth-broker-config";
 
 export type AuthGatewayAction = "serve" | "token" | "status" | "check";
@@ -162,22 +163,18 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	});
 	await storage.reload();
 
-	// Build the model resolver + catalog from pi-ai's bundled metadata, scoped
-	// to providers we hold credentials for. Format handlers ask `resolveModel`
-	// to translate a client-requested `model` field into a pi-ai `Model<Api>`
-	// before dispatch; `listModels` powers `/v1/models`.
-	const snapshot = storage.exportSnapshot();
-	const providersWithCreds = new Set<string>();
-	for (const entry of snapshot.credentials) providersWithCreds.add(entry.provider);
+	// Use the same registry OMP uses for its model selector and RPC catalog. The
+	// registry merges bundled metadata with the cached authoritative provider
+	// catalog, which is where subscription aliases such as the current Codex
+	// models live. Building this map from bundled metadata alone made those
+	// models selectable in Dex but unresolvable by the gateway.
+	const modelRegistry = new ModelRegistry(storage);
 	const modelById = new Map<string, Model<Api>>();
-	for (const provider of getBundledProviders()) {
-		if (!providersWithCreds.has(provider)) continue;
-		for (const model of getBundledModels(provider as GeneratedProvider)) {
-			// Always set the qualified key (no collision possible)
-			modelById.set(`${model.provider}/${model.id}`, model);
-			// Bare id as fallback for legacy clients (first-write-wins)
-			if (!modelById.has(model.id)) modelById.set(model.id, model);
-		}
+	for (const model of modelRegistry.getAvailable()) {
+		// Always set the qualified key (no collision possible).
+		modelById.set(`${model.provider}/${model.id}`, model);
+		// Bare id as fallback for legacy clients (first-write-wins).
+		if (!modelById.has(model.id)) modelById.set(model.id, model);
 	}
 
 	const handle = startAuthGateway({

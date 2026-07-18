@@ -407,6 +407,142 @@ export function requestRpcEditor(
 	} as RpcExtensionUIRequest);
 	return promise;
 }
+
+/**
+ * Max time to wait for the host to answer a login input prompt (API-key paste,
+ * device code, enterprise URL) before failing the login. Mandatory so a
+ * non-responding host can never hang the login RPC.
+ * Override via `PI_RPC_LOGIN_PROMPT_TIMEOUT_MS` (milliseconds).
+ */
+export const LOGIN_PROMPT_TIMEOUT_MS: number = (() => {
+	const raw = $env.PI_RPC_LOGIN_PROMPT_TIMEOUT_MS;
+	const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : 300_000;
+})();
+
+/** Emit an `input` extension UI request and wait for the host's response.
+ * Resolves `undefined` on cancel or timeout — never hangs. */
+export function requestRpcInput(
+	pendingRequests: Map<string, PendingExtensionRequest>,
+	output: RpcOutput,
+	title: string,
+	placeholder?: string,
+	timeoutMs: number = LOGIN_PROMPT_TIMEOUT_MS,
+): Promise<string | undefined> {
+	const id = Snowflake.next() as string;
+	const { promise, resolve, reject } = Promise.withResolvers<string | undefined>();
+	let settled = false;
+
+	const timeoutId = setTimeout(() => {
+		// Tell the host to close the dialog, then give up.
+		output({
+			type: "extension_ui_request",
+			id: Snowflake.next() as string,
+			method: "cancel",
+			targetId: id,
+		} as RpcExtensionUIRequest);
+		finish(undefined);
+	}, timeoutMs);
+
+	const cleanup = () => {
+		clearTimeout(timeoutId);
+		pendingRequests.delete(id);
+	};
+	const finish = (value: string | undefined) => {
+		if (settled) return;
+		settled = true;
+		cleanup();
+		resolve(value);
+	};
+
+	pendingRequests.set(id, {
+		resolve: response => {
+			if ("cancelled" in response && response.cancelled) {
+				finish(undefined);
+			} else if ("value" in response) {
+				finish(response.value);
+			} else {
+				finish(undefined);
+			}
+		},
+		reject: error => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(error);
+		},
+	});
+	output({
+		type: "extension_ui_request",
+		id,
+		method: "input",
+		title,
+		placeholder,
+		timeout: timeoutMs,
+	} as RpcExtensionUIRequest);
+	return promise;
+}
+
+/**
+ * OAuth controller callbacks for the RPC `login` command.
+ *
+ * `onPrompt` (API-key paste, device code, GitHub Enterprise URL) is forwarded
+ * to the host as an `input` extension UI request; cancel or timeout rejects so
+ * the login RPC always settles. `onManualCodeInput` is pinned to a
+ * never-settling promise: OAuthCallbackFlow races it against the local
+ * callback server, and never settling keeps that race blocked exactly as
+ * before (a rejection would spin the flow's retry loop). Without the explicit
+ * pin, auth-storage defaults `onManualCodeInput` to `onPrompt`, which is how
+ * API-key-paste providers (whose flows call onAuth before onPrompt) were
+ * previously misclassified as OAuth races and hung forever.
+ */
+export function createRpcLoginCallbacks(
+	providerId: string,
+	pendingRequests: Map<string, PendingExtensionRequest>,
+	output: RpcOutput,
+	promptTimeoutMs: number = LOGIN_PROMPT_TIMEOUT_MS,
+): {
+	onAuth: (info: { url: string; instructions?: string }) => void;
+	onProgress: (message: string) => void;
+	onPrompt: (prompt: { message: string; placeholder?: string }) => Promise<string>;
+	onManualCodeInput: () => Promise<string>;
+} {
+	return {
+		onAuth: info => {
+			output({
+				type: "extension_ui_request",
+				id: Snowflake.next() as string,
+				method: "open_url",
+				url: info.url,
+				instructions: info.instructions,
+			} as RpcExtensionUIRequest);
+		},
+		onProgress: message => {
+			output({
+				type: "extension_ui_request",
+				id: Snowflake.next() as string,
+				method: "notify",
+				message,
+				notifyType: "info",
+			} as RpcExtensionUIRequest);
+		},
+		onPrompt: async prompt => {
+			const value = await requestRpcInput(
+				pendingRequests,
+				output,
+				prompt.message,
+				prompt.placeholder,
+				promptTimeoutMs,
+			);
+			if (value === undefined) {
+				throw new Error(`Login prompt for provider '${providerId}' was cancelled or timed out.`);
+			}
+			return value;
+		},
+		onManualCodeInput: () => new Promise<string>(() => {}),
+	};
+}
+
 /**
  * Run in RPC mode.
  * Listens for JSON commands on stdin, outputs events and responses on stdout.
@@ -1304,46 +1440,11 @@ export async function runRpcMode(
 				if (!knownProvider) {
 					return error(id, "login", `Unknown OAuth provider: ${command.providerId}`);
 				}
-				const uiCtx = new RpcExtensionUIContext(pendingExtensionRequests, output);
-				// Track whether onAuth has fired. Providers that use OAuthCallbackFlow
-				// always call onAuth first (emit browser URL), then onManualCodeInput as
-				// a fallback. Providers that require interactive input (API-key paste,
-				// GitHub Enterprise URL, device-code entry) call onPrompt before onAuth.
-				// We use this ordering to self-classify at runtime — no static allowlist.
-				let authEmitted = false;
 				try {
-					await session.modelRegistry.authStorage.login(command.providerId, {
-						onAuth: info => {
-							authEmitted = true;
-							output({
-								type: "extension_ui_request",
-								id: Snowflake.next() as string,
-								method: "open_url",
-								url: info.url,
-								instructions: info.instructions,
-							} as RpcExtensionUIRequest);
-						},
-						onProgress: message => {
-							uiCtx.notify(message, "info");
-						},
-						onPrompt: () => {
-							if (!authEmitted) {
-								// onPrompt called before any auth URL — provider requires
-								// interactive input that cannot be satisfied headlessly.
-								return Promise.reject(
-									new Error(
-										`Provider '${command.providerId}' requires interactive prompts ` +
-											"which are not supported in RPC mode. Use the terminal UI to log in.",
-									),
-								);
-							}
-							// onAuth has already fired — we are inside OAuthCallbackFlow's
-							// manual-redirect fallback race. Returning a never-settling promise
-							// lets the race block until the callback server wins; a rejection
-							// would be caught as null and spin the while(true) loop.
-							return new Promise<string>(() => {});
-						},
-					});
+					await session.modelRegistry.authStorage.login(
+						command.providerId,
+						createRpcLoginCallbacks(command.providerId, pendingExtensionRequests, output),
+					);
 					await session.modelRegistry.refresh();
 					return success(id, "login", { providerId: command.providerId });
 				} catch (err: unknown) {
